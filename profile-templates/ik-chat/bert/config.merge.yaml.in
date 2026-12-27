@@ -1,0 +1,5 @@
+display:
+  platforms:
+    telegram:
+      streaming: false
+      interim_assistant_messages: false

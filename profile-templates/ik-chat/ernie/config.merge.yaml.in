@@ -1,0 +1,79 @@
+model:
+  context_length: 65536
+agent:
+  max_turns: 32
+  tool_loop_guardrails:
+    hard_stop_enabled: true
+    exact_failure_block_after: 3
+    same_tool_failure_halt_after: 4
+    no_progress_block_after: 3
+file_read_max_chars: 16000
+compression:
+  protect_last_n: 8
+display:
+  platforms:
+    telegram:
+      streaming: false
+      interim_assistant_messages: false
+    signal:
+      streaming: false
+      interim_assistant_messages: false
+skills:
+  disabled:
+  - kanban-codex-lane
+  - merge-reconciler
+  - kanban-orchestrator
+  - kanban-worker
+  - baoyu-article-illustrator
+  - baoyu-comic
+  - comfyui
+  - ascii-art
+  - pixel-art
+  - sketch
+  - touchdesigner-mcp
+  - heartmula
+  - github-issue-to-pr
+  - github-pr-workflow
+  - github-repo-management
+  - native-mcp
+  - mcporter
+  - subagent-driven-development
+  - spike
+  - test-driven-development
+  - hermes-agent-skill-authoring
+  - github-auth
+plugins:
+  enabled:
+  - ernie-chat
+tool_output:
+  max_bytes: 6000
+  max_lines: 100
+  max_line_length: 1200
+tools:
+  tool_search:
+    enabled: 'off'
+platform_toolsets:
+  signal:
+  - ernie-chat
+  - terminal
+  - file
+  - skills
+  - web
+  - vision
+  - memory
+  - todo
+  - cronjob
+  - session_search
+  telegram:
+  - ernie-chat
+  - terminal
+  - file
+  - skills
+  - web
+  - vision
+  - memory
+  - todo
+  - cronjob
+  - session_search
+  api_server:
+  - ernie-chat

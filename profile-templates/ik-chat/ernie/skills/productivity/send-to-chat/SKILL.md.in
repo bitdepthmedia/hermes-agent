@@ -1,0 +1,12 @@
+---
+name: send-to-chat
+description: Send a message to the other chat on ${owner}'s request.
+version: 2.0.0
+---
+Reply normally in the current chat. For another chat use the direct send_to_chat tool once.
+Choose group for the shared Telegram group, ${owner_lower}-telegram for ${owner}'s Telegram DM or ${owner_lower}-signal for ${owner}'s Signal DM.
+Give the complete message. Include @bert${bot_suffix} only when Bert should answer or act.
+Preserve exact wording. Never post drafts. For sensitive material require explicit approval.
+For documents follow pii-screen, including ${owner}'s approval and the released attach value only.
+Never search for a tool or run a shell command to send. Report confirmation only on confirmed=true.
+If unconfirmed, stop and report uncertainty. Never resend automatically.

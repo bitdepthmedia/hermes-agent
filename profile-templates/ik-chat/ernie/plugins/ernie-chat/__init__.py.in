@@ -1,0 +1,180 @@
+"""Profile-local chat actions. No bot credentials, arbitrary destinations or shell commands."""
+import json
+import logging
+import re
+import sqlite3
+import threading
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parents[2]
+GROUP = "${group_id}"
+TARGETS = {"group": "telegram:" + GROUP, "${owner_lower}-telegram": "telegram:${telegram_dm}", "${owner_lower}-signal": "signal"}
+LABELS = {"group": "the Bert & Ernie Telegram group", "${owner_lower}-telegram": "${owner}’s Telegram chat",
+          "${owner_lower}-signal": "${owner}’s Signal chat"}
+LOG = logging.getLogger("ernie.chat")
+LOCK = threading.RLock()
+TURNS = {}
+ACTION = re.compile(r"\b(send|post|tell|message|ask|forward|ping|relay|contact|notify|let|reach out|pass along|share|write to)\b", re.I)
+DEST = re.compile(r"\b(bert(?:${bot_suffix})?|telegram|group(?: chat)?|signal)\b", re.I)
+DIAG = re.compile(r"self[- ]?diagno|diagnos(?:e|tic|is).{0,90}(?:yourself|your |messag|deliver|signal|telegram|handoff|gateway)|(?:missed|failed|missing|undelivered) (?:message|handoff|delivery)|(?:trace|screen|check).{0,80}(?:delivery logs|missed message)|why (?:didn.t|did not|couldn.t) you (?:send|post|reply)", re.I | re.S)
+
+def inspect_delivery():
+    """Read a single bounded slice. Do not include chat text or log lines in the answer."""
+    try:
+        gateway = json.loads((HOME / "gateway_state.json").read_text())
+        platforms = gateway["platforms"]
+        connected = [k for k in ("signal","telegram") if platforms.get(k, {}).get("state") == "connected"]
+        with sqlite3.connect((HOME/"state.db").as_uri()+"?mode=ro", uri=True, timeout=1) as db:
+            rows = db.execute("""SELECT m.role, m.tool_name, substr(m.content,1,800),
+                  datetime(m.timestamp,'unixepoch','localtime') FROM messages m
+                  JOIN sessions s on m.session_id=s.id WHERE s.source='signal'
+                  AND m.role IN ('user','tool') AND m.compacted=0 ORDER BY m.id DESC LIMIT 60""").fetchall()
+        status = "Gateway reports connected on " + (", ".join(connected) or "neither channel") + ". "
+        result = None
+        for role, tool, body, stamp in rows:
+            body = body or ""
+            if tool == "send_to_chat":
+                try:
+                    receipt = json.loads(body)
+                    if receipt.get("target") == "group":
+                        result = "Telegram accepted the group post." if receipt.get("confirmed") is True else "No successful group receipt."
+                except (ValueError, AttributeError):
+                    pass
+            if tool == "tool_call" and "cannot invoke 'tool_describe'" in body and not result:
+                result = "Tool selection failed before a confirmed send."
+            if role == "user" and ACTION.search(body) and DEST.search(body) and not DIAG.search(body):
+                return status + "Latest matching Signal request (" + stamp + " local). " + (result or "No group receipt recorded. Delivery unverified.")
+            if role == "user":
+                result = None
+        return status + "No matching Signal handoff in the recent history. Delivery unverified."
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        return "Local delivery evidence unavailable. Delivery unverified."
+
+def requested_body(text):
+    """Take explicit wording from this turn only. Never include older conversation text."""
+    text = text.strip()
+    request = re.fullmatch(
+        r"(?:ernie[, ]+)?(?:please )?(?:ask|tell) (?:@?bert(?:${bot_suffix})?)"
+        r"(?: (?:in|on|via) (?:the |our )?(?:shared )?(?:telegram )?(?:group(?: chat)?|telegram))?"
+        r" to ((?:reply|respond|answer|say|acknowledge|confirm) [^\n]{1,600})", text, re.I)
+    if request:
+        return "@bert${bot_suffix} ${owner} asks you to " + request[1]
+    quote = re.fullmatch(
+        r'(?:please )?(?:post|send) (?:exactly |verbatim )?(?:this )?(?:in|to) (?:the |our )?(?:telegram )?group(?: chat)?[: ]+["“]([^"”\n]+)["”]\.?',
+        text, re.I)
+    return quote[1] if quote else None
+
+def content_matches(request, proposal):
+    # Disallow unrelated details carried forward from a previous turn.
+    boilerplate = set("bert${bot_suffix} bert ${owner_lower} ernie hey hello hi would could should kindly please thanks thank quick look check wants asks asked asking request message from about need needs confirm reply respond know tell take have received receive when think here group telegram signal yours mine this that these those there with what your they only into were much just like done".split())
+    def terms(value):
+        return set(re.findall(r"\b(?:\w{4,}|\d+)\b", value.casefold()))
+    return not (terms(proposal) - terms(request) - boilerplate)
+
+def start(*, session_id, user_message, platform, task_id="", turn_id="", **kw):
+    platform = getattr(platform, "value", platform)
+    if not session_id or platform not in ("signal","telegram","api_server"):
+        return
+    text = str(user_message).split("Do not guess a reply destination when these fields are insufficient.")[-1]
+    diagnostic = DIAG.search(text)
+    from gateway.session_context import get_session_env
+    group = get_session_env("HERMES_SESSION_CHAT_TYPE") in ("group","supergroup","channel")
+    preview = re.search(r"\b(?:do not|don't|don’t|never|without|not yet|draft(?: only)?|mock|simulate|dry[- ]run)\b",text,re.I)
+    intent = bool(ACTION.search(text) and DEST.search(text) and not preview)
+    target = None
+    if intent and not group and not diagnostic:
+        if re.search(r"\b(?:bert(?:${bot_suffix})?|group)\b", text, re.I):
+            target = "group"
+        elif platform != "signal" and re.search(r"\bsignal\b", text, re.I):
+            target = "${owner_lower}-signal"
+        elif platform != "telegram" and re.search(r"\btelegram\b", text, re.I):
+            target = "${owner_lower}-telegram"
+    state = dict(request=text, task=task_id, turn=turn_id, target=target, attempted=False, confirmed=False,
+                 diagnostic=inspect_delivery() if diagnostic else "", group=group,
+                 ask_bert=bool(re.search(r"\b(?:ask|tell|ping|contact|notify|message|reach out to) (?:@)?bert(?:${bot_suffix})?\b",text,re.I)))
+    with LOCK:
+        TURNS[session_id] = state
+    if diagnostic:
+        return {"context":"One local diagnostic pass is complete. Reply with this evidence only. No tools, no polling. " + state["diagnostic"]}
+    if target:
+        return {"context":f"Ignore prior tasks. Use ONLY details in THIS message. For an authorized post use the direct send_to_chat tool NOW, target={target}. No shell, skill lookup or tool_search. Include @bert${bot_suffix} for a question or action by Bert. Never infer permission for a draft or sensitive disclosure. Stop after the receipt."}
+
+def before(*, session_id="", tool_name="", args=None, turn_id="", **kw):
+    with LOCK:
+        state = TURNS.get(session_id)
+        if not state or (turn_id and state["turn"] and state["turn"] != turn_id):
+            return
+        if state["diagnostic"]:
+            return {"action":"block","message":"Diagnostic pass complete. Return the supplied report now. No more tools."}
+        if state["attempted"] or (tool_name in ("terminal","execute_code") and re.search(r"ernie_send\.sh|hermes(?:_cli.main)?\s+send\b",str(args))):
+            return {"action":"block","message":"Stop after one send attempt. Only send_to_chat can confirm a cross-chat post."}
+
+def deliver(target, message):
+    from tools.send_message_tool import send_message_tool
+    data = json.loads(send_message_tool({"action":"send","target":TARGETS[target],"message":message}))
+    if not isinstance(data,dict) or data.get("success") is not True or any(data.get(k) for k in ("error","skipped","warnings")):
+        return False
+    if target == "${owner_lower}-signal":
+        return data.get("platform") == "signal"
+    return (data.get("platform") == "telegram" and bool(data.get("message_id"))
+            and (target != "group" or str(data.get("chat_id")) == GROUP))
+
+def send(args, session_id="", task_id="", **kw):
+    target, text = args.get("target"), args.get("message")
+    with LOCK:
+        s = TURNS.get(session_id)
+        if (not s or s["task"] != task_id or s["diagnostic"] or s["group"] or s["attempted"]
+                or not isinstance(target,str) or target not in TARGETS or target != s["target"]):
+            return json.dumps({"error":"No matching cross-chat request, or already attempted. Do not retry."})
+        body = requested_body(s["request"]) if target == "group" else None
+        if body:
+            text = body
+        if not isinstance(text,str) or not text.strip() or len(text)>3500 or text.lstrip().startswith("/") or "\0" in text:
+            return json.dumps({"error":"One non-command message of 1–3500 characters required."})
+        if re.search(r"MEDIA\s*:|\[\[|file://", text, re.I):
+            allowed = HOME / "document_cache" / "pii-screen"
+            caption, _, filename = text.partition("MEDIA:")
+            file = Path(filename.strip())
+            if not (target=="group" and text.count("MEDIA:")==1 and len(text)<500 and "@bert${bot_suffix}" in caption
+                    and not re.search(r"MEDIA\s*:|\[\[|file://",caption,re.I) and file.is_file()
+                    and not file.is_symlink() and file.resolve().parent == allowed.resolve()
+                    and re.fullmatch(r"screened-[\w.-]+-[a-f0-9]+\.md", file.name)):
+                return json.dumps({"error":"Only approved pii-screen releases are supported."})
+        elif not body and not content_matches(s["request"], text):
+            return json.dumps({"error":"Extra content from outside this request. Use only the current message, or ask ${owner} for exact text."})
+        if target == "group" and s["ask_bert"] and "@bert${bot_suffix}" not in text.lower():
+            text = "@bert${bot_suffix} " + text
+        s["attempted"] = True
+    try:
+        ok = deliver(target,text)
+    except Exception as exc:
+        LOG.warning("Delivery unconfirmed (%s)", type(exc).__name__)
+        ok = False
+    with LOCK:
+        s["confirmed"] = ok
+    LOG.info("send_to_chat target=%s confirmed=%s",target,ok)
+    return json.dumps({"target":target,"confirmed":ok,"instruction":"Stop now. Do not resend."})
+
+def finish(*, session_id, response_text, **kw):
+    with LOCK:
+        s = TURNS.pop(session_id,None)
+    if not s:
+        return
+    if s["diagnostic"]:
+        return s["diagnostic"]
+    if s["confirmed"]:
+        return "Sent to " + LABELS[s["target"]] + "."
+    if s["attempted"]:
+        return "I couldn't confirm delivery to " + LABELS[s["target"]] + ". Check there before retrying."
+    if s["target"]:
+        if "?" in str(response_text):
+            return "No message sent. What exact wording should I use?"
+        return "No message sent. I did not get a delivery receipt."
+
+def register(ctx):
+    ctx.register_tool(name="send_to_chat",toolset="ernie-chat",handler=send,schema={
+        "name":"send_to_chat","description":"Send one authorized message to another chat. Use group for Bert and include @bert${bot_suffix} for a request. Never send drafts or private information. End after the receipt.",
+        "parameters":{"type":"object","properties":{"target":{"type":"string","enum":list(TARGETS)},
+        "message":{"type":"string"}},"required":["target","message"],"additionalProperties":False}})
+    for name,fn in (("pre_llm_call",start),("pre_tool_call",before),("transform_llm_output",finish)):
+        ctx.register_hook(name,fn)
