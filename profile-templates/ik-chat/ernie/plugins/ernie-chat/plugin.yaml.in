@@ -1,0 +1,6 @@
+name: ernie-chat
+version: 1.0.0
+kind: standalone
+description: Fixed chat destinations, delivery receipts and local messaging diagnostics.
+provides_tools: [send_to_chat]
+hooks: [pre_llm_call, pre_tool_call, transform_llm_output]
